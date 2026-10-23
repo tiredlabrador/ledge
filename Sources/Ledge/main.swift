@@ -81,12 +81,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return self.glassRect.contains(NSEvent.mouseLocation)
         }
         model.onUpdate = { [weak self] in self?.sync() }
+        model.isOnLaptopScreen = { [weak self] in
+            guard let self, let screen = self.dockScreen(),
+                  let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else { return false }
+            return CGDisplayIsBuiltin(n.uint32Value) != 0
+        }
         model.start()
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil, queue: .main
-        ) { [weak self] _ in self?.reposition() }
+        ) { [weak self] _ in self?.reposition(); self?.sync() }
+    }
+
+    /// Opening Ledge again while it's running is the way back if it's hidden by
+    /// "Hide on Laptop Screen" — otherwise there'd be nothing to right-click.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if model.hiddenByLaptopRule { model.setHideOnLaptop(false) }
+        return false
     }
 
     /// Fade the panel in/out to match whether music is (recently) playing.

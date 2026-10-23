@@ -195,6 +195,9 @@ struct WidgetView: View {
                 Button("For " + opt.label) { model.snooze(opt.seconds) }
             }
             Divider()
+            Button((model.hideOnLaptop ? "\u{2713} " : "") + "Hide on Laptop Screen") {
+                model.setHideOnLaptop(!model.hideOnLaptop)
+            }
             Button((model.showHideButton ? "\u{2713} " : "") + "Show Hide Button") {
                 model.toggleHideButton()
             }

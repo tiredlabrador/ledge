@@ -52,6 +52,9 @@ Handy on a laptop, where it can sit over something you need.
   invisible and clicks go straight through to whatever's behind. Move the mouse
   away and it's back.
 - **Hide → For…** tucks it away for 30 seconds, 1 minute or 5 minutes.
+- **Hide → Hide on Laptop Screen** keeps Ledge off a laptop's own screen entirely —
+  it only appears when your Dock is on an external display. To get it back while
+  on the laptop, open Ledge again from Applications.
 - Both the hide button and see-through can be switched off under **Hide**.
 - **Auto-Hide After** sets how long it lingers once playback stops.
 

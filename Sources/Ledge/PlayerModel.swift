@@ -114,8 +114,25 @@ final class PlayerModel: ObservableObject {
         onUpdate?()
     }
 
+    /// Stay out of the way entirely on the laptop's own screen (shows only when
+    /// the Dock is on an external display).
+    @Published private(set) var hideOnLaptop: Bool =
+        UserDefaults.standard.bool(forKey: "LedgeHideOnLaptop")
+
+    /// Set by the app: is the Dock (and so Ledge) on the built-in laptop screen?
+    var isOnLaptopScreen: (() -> Bool)?
+
+    func setHideOnLaptop(_ on: Bool) {
+        hideOnLaptop = on
+        UserDefaults.standard.set(on, forKey: "LedgeHideOnLaptop")
+        onUpdate?()
+    }
+
+    var hiddenByLaptopRule: Bool { hideOnLaptop && (isOnLaptopScreen?() ?? false) }
+
     var shouldShow: Bool {
         guard track != nil, sourceRunning else { return false }
+        if hiddenByLaptopRule { return false }
         if let until = hiddenUntil {
             // Don't pop back while the cursor is still where the widget sits —
             // it would land on top of whatever you're clicking.
