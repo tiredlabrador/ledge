@@ -69,13 +69,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.ignoresMouseEvents = true
         panel = p
 
+        migrateDisplayKeys()
         reposition()
         p.orderFrontRegardless()
 
         model.onSetDefault = { [weak self] in self?.setDefaultPosition() }
         model.onResetPosition = { [weak self] in self?.resetPosition() }
         model.currentWindowOrigin = { [weak self] in self?.panel.frame.origin ?? .zero }
-        model.onMoveWindowTo = { [weak self] p in self?.panel.setFrameOrigin(p) }
+        model.onMoveWindowTo = { [weak self] p in
+            self?.panel.setFrameOrigin(p)
+            self?.saveCurrentPosition()
+        }
         model.isMouseOverWidget = { [weak self] in
             guard let self else { return false }
             return self.glassRect.contains(NSEvent.mouseLocation)
@@ -200,7 +204,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func resetPosition() {
         guard let screen = screenContaining(panel.frame) ?? dockScreen() else { return }
         let target = defaultOrigin(for: screen) ?? homeOrigin(for: screen)
-        panel.setFrameOrigin(target) // windowDidMove persists this as the current spot
+        panel.setFrameOrigin(target)
+        saveCurrentPosition()
     }
 
     /// Built-in home: bottom-left, just above the dock band.
@@ -212,7 +217,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// Persist the panel's spot whenever the user finishes dragging it.
-    func windowDidMove(_ notification: Notification) {
+    /// Remember the current spot. Called only after the user drags or resets —
+    /// not on every window move, because macOS also shifts windows around when
+    /// displays sleep or reconnect, and those moves overwrote the chosen spot.
+    private func saveCurrentPosition() {
         guard let screen = screenContaining(panel.frame) else { return }
         var all = positions()
         let o = panel.frame.origin
@@ -240,9 +248,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return NSPoint(x: xy[0], y: xy[1])
     }
 
+    /// A key that identifies the physical monitor. macOS hands a display a NEW
+    /// number each time it reconnects (sleep, replug), so keying by that number
+    /// lost the saved spot every time; the display's UUID stays the same.
     private func displayID(for screen: NSScreen) -> String {
-        let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-        return num?.stringValue ?? "main"
+        guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        else { return "main" }
+        if let uuid = CGDisplayCreateUUIDFromDisplayID(num.uint32Value)?.takeRetainedValue(),
+           let str = CFUUIDCreateString(nil, uuid) as String? {
+            return str
+        }
+        return num.stringValue
+    }
+
+    /// One-off: saved spots used to be keyed by display number. Carry over the
+    /// homes for the monitors connected right now; drop the rest (stale numbers).
+    private func migrateDisplayKeys() {
+        let flag = "LedgeKeysAreUUIDs"
+        guard !UserDefaults.standard.bool(forKey: flag) else { return }
+        let old = defaults()
+        var migrated: [String: [Double]] = [:]
+        for screen in NSScreen.screens {
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                  let xy = old[num.stringValue] else { continue }
+            migrated[displayID(for: screen)] = xy
+        }
+        UserDefaults.standard.set(migrated, forKey: Self.defaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.positionsKey)
+        UserDefaults.standard.set(true, forKey: flag)
     }
 
     /// Whichever screen currently hosts the dock (falls back to main / first).
