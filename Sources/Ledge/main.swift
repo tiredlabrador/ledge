@@ -44,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var activity: NSObjectProtocol?
     private var seeThrough = false
     private var seeThroughTimer: Timer?
+    private var fade = 0 // which fade is the latest
 
     // Keep in sync with WidgetView.glassW / glassH / margin.
     private static let glassW: CGFloat = 270
@@ -52,8 +53,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private static var windowSize: NSSize {
         NSSize(width: glassW + margin * 2, height: glassH + margin * 2)
     }
-    private static let positionsKey = "LedgePositions" // [displayID: [x, y]] current spot
-    private static let defaultsKey = "LedgeDefaults"   // [displayID: [x, y]] user's home spot
+    // Spots are measured from their own screen's corner, so they still mean the
+    // same place when screens are rearranged or one is unplugged.
+    private static let spotKey = "LedgeSpots" // [displayID: [x, y]] current spot
+    private static let homeKey = "LedgeHomes" // [displayID: [x, y]] user's home spot
+    /// Where versions before 1.11 kept them, measured from the main screen's corner.
+    private static let oldKeys = [spotKey: "LedgePositions", homeKey: "LedgeDefaults"]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Keep polling timers accurate even while the window is invisible (no App Nap).
@@ -69,17 +74,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.ignoresMouseEvents = true
         panel = p
 
-        migrateDisplayKeys()
         reposition()
         p.orderFrontRegardless()
 
         model.onSetDefault = { [weak self] in self?.setDefaultPosition() }
         model.onResetPosition = { [weak self] in self?.resetPosition() }
         model.currentWindowOrigin = { [weak self] in self?.panel.frame.origin ?? .zero }
-        model.onMoveWindowTo = { [weak self] p in
-            self?.panel.setFrameOrigin(p)
-            self?.saveCurrentPosition()
-        }
+        model.onMoveWindowTo = { [weak self] p in self?.panel.setFrameOrigin(p) }
+        model.onDragEnded = { [weak self] in self?.saveCurrentPosition() }
+        model.onNeedsPrompt = { NSApp.activate(ignoringOtherApps: true) }
         model.isMouseOverWidget = { [weak self] in
             guard let self else { return false }
             return self.glassRect.contains(NSEvent.mouseLocation)
@@ -96,7 +99,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil, queue: .main
-        ) { [weak self] _ in self?.reposition(); self?.sync() }
+        ) { [weak self] _ in
+            guard let self else { return }
+            if !self.model.hiddenByLaptopRule { self.reposition() } // else don't flash up there
+            self.model.tick()
+        }
     }
 
     /// Opening Ledge again while it's running is the way back if it's hidden by
@@ -112,8 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let should = model.shouldShow
         guard should != visible else { return }
         visible = should
-        model.visible = should
         if should { reposition() } // place it correctly as it appears
+        model.visible = should
         updateSeeThroughTimer()
         applyAppearance(duration: should ? 0.45 : 0.9)
     }
@@ -128,6 +135,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             panel.animator().alphaValue = target
         }
+        // While the display is asleep, fades neither run nor report finishing, which
+        // would leave Ledge invisible on waking. So settle the result on a timer.
+        fade += 1
+        let latest = fade
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05) { [weak self] in
+            guard let self, self.fade == latest else { return } // a newer fade took over
+            if self.panel.alphaValue != target { self.panel.alphaValue = target }
+        }
     }
 
     // MARK: - See-through (tap Option over the widget)
@@ -137,10 +152,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.frame.insetBy(dx: Self.margin, dy: Self.margin)
     }
 
-    /// Watch the Option key only while the widget is on screen. Reads the live
-    /// modifier state directly, so it needs no extra permissions.
+    /// Watch the Option key only while the cursor is over the widget. Reads the
+    /// live modifier state directly, so it needs no extra permissions.
     private func updateSeeThroughTimer() {
-        if visible && model.seeThroughEnabled {
+        if visible && model.seeThroughEnabled
+            && (seeThrough || model.hovering || glassRect.contains(NSEvent.mouseLocation)) {
             guard seeThroughTimer == nil else { return }
             let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in self?.checkSeeThrough() }
             RunLoop.main.add(t, forMode: .common)
@@ -162,6 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if !over {
             setSeeThrough(false)
         }
+        if !over { updateSeeThroughTimer() } // left: stop watching
     }
 
     private func setSeeThrough(_ on: Bool) {
@@ -179,13 +196,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // Prefer exactly where it was last left; else the user's saved default;
         // else the built-in bottom-left home.
-        let origin: NSPoint
-        let saved = savedOrigin(for: screen)
-        if let saved, isReasonablyVisible(NSRect(origin: saved, size: Self.windowSize)) {
-            origin = saved
-        } else {
-            origin = defaultOrigin(for: screen) ?? homeOrigin(for: screen)
-        }
+        let last = spot(Self.spotKey, on: screen), home = spot(Self.homeKey, on: screen)
+        let origin = last ?? home ?? homeOrigin(for: screen)
 
         let frame = NSRect(origin: origin, size: Self.windowSize)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
@@ -193,59 +205,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Save wherever the widget currently sits as this screen's default "home".
     private func setDefaultPosition() {
-        guard let screen = screenContaining(panel.frame) ?? dockScreen() else { return }
-        var all = defaults()
-        let o = panel.frame.origin
-        all[displayID(for: screen)] = [Double(o.x), Double(o.y)]
-        UserDefaults.standard.set(all, forKey: Self.defaultsKey)
+        saveSpot(under: Self.homeKey)
     }
 
     /// Jump back to the saved default home (or the built-in bottom-left one).
     private func resetPosition() {
         guard let screen = screenContaining(panel.frame) ?? dockScreen() else { return }
-        let target = defaultOrigin(for: screen) ?? homeOrigin(for: screen)
+        let target = spot(Self.homeKey, on: screen) ?? homeOrigin(for: screen)
         panel.setFrameOrigin(target)
         saveCurrentPosition()
     }
 
     /// Built-in home: bottom-left, just above the dock band.
     private func homeOrigin(for screen: NSScreen) -> NSPoint {
-        let f = screen.frame
-        let band = screen.visibleFrame.minY - screen.frame.minY
-        let b = band > 8 ? band : 8
-        return NSPoint(x: f.minX + 12 - Self.margin, y: f.minY + b + 6 - Self.margin)
+        let v = screen.visibleFrame // what's left after the Dock, whichever side it's on
+        let y = max(v.minY, screen.frame.minY + 8)
+        return NSPoint(x: v.minX + 12 - Self.margin, y: y + 6 - Self.margin)
     }
 
-    /// Persist the panel's spot whenever the user finishes dragging it.
-    /// Remember the current spot. Called only after the user drags or resets —
+    /// Remember the current spot. Called only after the user drags or resets,
     /// not on every window move, because macOS also shifts windows around when
     /// displays sleep or reconnect, and those moves overwrote the chosen spot.
-    private func saveCurrentPosition() {
-        guard let screen = screenContaining(panel.frame) else { return }
-        var all = positions()
-        let o = panel.frame.origin
-        all[displayID(for: screen)] = [Double(o.x), Double(o.y)]
-        UserDefaults.standard.set(all, forKey: Self.positionsKey)
-    }
+    private func saveCurrentPosition() { saveSpot(under: Self.spotKey) }
 
     // MARK: - Position storage / screen helpers
 
-    private func positions() -> [String: [Double]] {
-        UserDefaults.standard.dictionary(forKey: Self.positionsKey) as? [String: [Double]] ?? [:]
+    private func spots(_ key: String) -> [String: [Double]] {
+        UserDefaults.standard.dictionary(forKey: key) as? [String: [Double]] ?? [:]
     }
 
-    private func savedOrigin(for screen: NSScreen) -> NSPoint? {
-        guard let xy = positions()[displayID(for: screen)], xy.count == 2 else { return nil }
-        return NSPoint(x: xy[0], y: xy[1])
+    private func saveSpot(under key: String) {
+        guard let screen = screenContaining(panel.frame) else { return }
+        var all = spots(key)
+        let o = panel.frame.origin, c = screen.frame.origin
+        all[displayID(for: screen)] = [Double(o.x - c.x), Double(o.y - c.y)]
+        UserDefaults.standard.set(all, forKey: key)
     }
 
-    private func defaults() -> [String: [Double]] {
-        UserDefaults.standard.dictionary(forKey: Self.defaultsKey) as? [String: [Double]] ?? [:]
-    }
-
-    private func defaultOrigin(for screen: NSScreen) -> NSPoint? {
-        guard let xy = defaults()[displayID(for: screen)], xy.count == 2 else { return nil }
-        return NSPoint(x: xy[0], y: xy[1])
+    /// The saved spot, or nil if there isn't one that can be seen on this screen.
+    private func spot(_ key: String, on screen: NSScreen) -> NSPoint? {
+        let id = displayID(for: screen), f = screen.frame
+        func place(_ xy: [Double]?) -> NSPoint? {
+            guard let xy, xy.count == 2 else { return nil }
+            let p = NSPoint(x: f.minX + xy[0], y: f.minY + xy[1])
+            return isReasonablyVisible(NSRect(origin: p, size: Self.windowSize), on: screen) ? p : nil
+        }
+        var all = spots(key)
+        if let xy = all[id] { return place(xy) }
+        // Not seen since updating: convert the old entry now, while this screen is
+        // here to measure against. If it was the main screen then, it needs no change.
+        guard let old = spots(Self.oldKeys[key]!)[id], old.count == 2 else { return nil }
+        for xy in [[old[0] - f.minX, old[1] - f.minY], old] {
+            guard let p = place(xy) else { continue }
+            all[id] = xy
+            UserDefaults.standard.set(all, forKey: key)
+            return p
+        }
+        return nil
     }
 
     /// A key that identifies the physical monitor. macOS hands a display a NEW
@@ -261,27 +277,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return num.stringValue
     }
 
-    /// One-off: saved spots used to be keyed by display number. Carry over the
-    /// homes for the monitors connected right now; drop the rest (stale numbers).
-    private func migrateDisplayKeys() {
-        let flag = "LedgeKeysAreUUIDs"
-        guard !UserDefaults.standard.bool(forKey: flag) else { return }
-        let old = defaults()
-        var migrated: [String: [Double]] = [:]
-        for screen in NSScreen.screens {
-            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-                  let xy = old[num.stringValue] else { continue }
-            migrated[displayID(for: screen)] = xy
-        }
-        UserDefaults.standard.set(migrated, forKey: Self.defaultsKey)
-        UserDefaults.standard.removeObject(forKey: Self.positionsKey)
-        UserDefaults.standard.set(true, forKey: flag)
-    }
-
-    /// Whichever screen currently hosts the dock (falls back to main / first).
+    /// Whichever screen currently hosts the Dock, on any side. If the Dock is set
+    /// to hide itself there's no telling, so use the main display: always the same
+    /// one, rather than whichever was clicked last.
     private func dockScreen() -> NSScreen? {
-        for s in NSScreen.screens where s.visibleFrame.minY - s.frame.minY > 8 { return s }
-        return NSScreen.main ?? NSScreen.screens.first
+        NSScreen.screens.first {
+            $0.visibleFrame.minY - $0.frame.minY > 8
+                || $0.visibleFrame.minX - $0.frame.minX > 8
+                || $0.frame.maxX - $0.visibleFrame.maxX > 8
+        } ?? NSScreen.screens.first
     }
 
     private func screenContaining(_ frame: NSRect) -> NSScreen? {
@@ -292,15 +296,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
     }
 
-    /// True if enough of the widget lands on some screen that it isn't lost —
-    /// used only to fall back to the default if a saved spot is now off-screen
-    /// (e.g. a display was unplugged), never to reposition an otherwise-fine spot.
-    private func isReasonablyVisible(_ frame: NSRect) -> Bool {
-        for s in NSScreen.screens {
-            let i = s.frame.intersection(frame)
-            if i.width > 60, i.height > 40 { return true }
-        }
-        return false
+    /// True if enough of the widget lands on the screen that it isn't lost. Used
+    /// only to fall back to the default, never to move an otherwise-fine spot.
+    private func isReasonablyVisible(_ frame: NSRect, on screen: NSScreen) -> Bool {
+        let i = screen.frame.intersection(frame)
+        return i.width > 60 && i.height > 40
     }
 }
 

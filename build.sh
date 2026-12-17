@@ -12,5 +12,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
 cp .build/release/Ledge "$APP/Contents/MacOS/Ledge"
 [ -f Ledge.icns ] && cp Ledge.icns "$APP/Contents/Resources/Ledge.icns"
-codesign --force --sign - "$APP"
+# Identify the app by name rather than by this exact build, so macOS keeps its
+# Music/Spotify permission across updates instead of asking again every time.
+codesign --force --sign - -r='designated => identifier "com.domhart.ledge"' "$APP"
 echo "Built and installed: $APP"

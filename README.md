@@ -15,22 +15,22 @@ up to 5 minutes, or never). Hover over it for playback controls.
 1. Download **`Ledge.zip`** from the [latest release](../../releases/latest) and
    unzip it.
 2. Move **Ledge.app** to your **Applications** folder.
-3. **Right-click it → Open** (don't double-click the first time). macOS will warn
-   that it can't verify the app — click **Open**. You only do this once.
+3. **Open it.** macOS will say it can't verify the app. Click **Done**, then go to
+   **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**
+   next to Ledge. You only do this once.
 
-   > This happens because Ledge isn't signed with a paid Apple Developer
-   > account — it's a free hobby app. It's completely safe; the code is all here
-   > in this repo.
+   > This happens because Ledge isn't signed with a paid Apple Developer account:
+   > it's a free hobby app. All the code is here in this repo.
 
-4. The first time it runs, macOS will ask permission to control **Music** and
-   **Spotify** — click **OK** for each. That's how it reads what's playing.
+4. The first time it sees **Music** or **Spotify**, macOS asks whether Ledge may
+   control it. Click **Allow**. That's how it reads what's playing.
 
 That's it. Start playing something and the widget appears.
 
 ### Requirements
 
-- macOS 15 (Sequoia) or newer. On macOS 26 (Tahoe) it uses real Liquid Glass; on
-  15–25 it falls back to a frosted look.
+- macOS 15 (Sequoia) or newer. On macOS 26 (Tahoe) and newer it uses
+  real Liquid Glass; on 15 it falls back to a frosted look.
 - Apple Music and/or Spotify (the desktop apps).
 
 ## Using it
@@ -46,7 +46,7 @@ That's it. Start playing something and the widget appears.
 
 Handy on a laptop, where it can sit over something you need.
 
-- **Hide button** — hover and click the 👁‍🗨 eye icon to tuck it away for 5 seconds.
+- **Hide button** — hover and click the eye icon to tuck it away for 5 seconds.
   It won't come back while your mouse is still where it sits.
 - **See through** — with the mouse over it, tap **⌥ Option**. It turns almost
   invisible and clicks go straight through to whatever's behind. Move the mouse
@@ -73,13 +73,14 @@ isn't required.
 
 ```bash
 ./build.sh      # builds for your Mac and installs to ~/Applications/Ledge.app
+./test.sh       # checks the logic against a pretend player, no music involved
 ./package.sh    # builds a universal (Apple Silicon + Intel) Ledge.zip in dist/
 ```
 
 ## How it works
 
-Ledge polls Music and Spotify once a second via AppleScript (and reacts instantly
-to their playback notifications) to get the current track, artwork, and position.
+Music and Spotify announce every change, and Ledge then asks them for the details
+over AppleScript. It also checks every few seconds in case an announcement is missed.
 It draws a borderless, non-activating floating panel that never steals focus and
 hides over full-screen apps, just like the Dock. There's no system-wide "now
 playing" feed involved, so it only follows those two apps — not browser or other

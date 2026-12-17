@@ -1,16 +1,21 @@
 import AppKit
 import SwiftUI
 
-/// The player pill. At rest: artwork + title + artist, roomy and centred.
-/// On hover: large playback controls take over the whole text area.
 /// View-local state. Kept in an ObservableObject rather than `@State`, because
 /// on the macOS 27 SDK `@State` is a macro whose plugin ships only with full
 /// Xcode — the Command Line Tools we build with can't compile it.
 final class WidgetUIState: ObservableObject {
     @Published var hovering = false
     var dragAnchor: (mouse: CGPoint, origin: CGPoint)?
+    var dragEndedAt: TimeInterval = 0
+
+    /// The pill follows the cursor, so a drag that starts on a button also ends on
+    /// it, which would press it. True during a drag and for a moment after.
+    var justDragged: Bool { dragAnchor != nil || ProcessInfo.processInfo.systemUptime - dragEndedAt < 0.2 }
 }
 
+/// The player pill. At rest: artwork + title + artist, roomy and centred.
+/// On hover: large playback controls take over the whole text area.
 struct WidgetView: View {
     @ObservedObject var model: PlayerModel
     @ObservedObject var ui: WidgetUIState
@@ -43,6 +48,7 @@ struct WidgetView: View {
     }
 
     private func clearHover() {
+        endDrag() // hidden mid-drag: the gesture never gets its ending
         ui.hovering = false
         model.hovering = false
     }
@@ -51,8 +57,9 @@ struct WidgetView: View {
     /// position so there's no drift and no AppKit edge magnetism. Buttons still
     /// get their taps (this only kicks in past a small movement threshold).
     private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 3)
+        DragGesture(minimumDistance: 6) // a wobbly click is still a click
             .onChanged { _ in
+                guard model.visible, !model.seeThrough else { return } // hidden mid-drag
                 let mouse = NSEvent.mouseLocation
                 let anchor = ui.dragAnchor ?? (mouse, model.currentWindowOrigin?() ?? .zero)
                 if ui.dragAnchor == nil { ui.dragAnchor = anchor }
@@ -61,7 +68,14 @@ struct WidgetView: View {
                     y: anchor.origin.y + (mouse.y - anchor.mouse.y)
                 ))
             }
-            .onEnded { _ in ui.dragAnchor = nil }
+            .onEnded { _ in endDrag() }
+    }
+
+    private func endDrag() {
+        guard ui.dragAnchor != nil else { return }
+        ui.dragAnchor = nil
+        ui.dragEndedAt = ProcessInfo.processInfo.systemUptime
+        model.onDragEnded?()
     }
 
     private var content: some View {
@@ -98,16 +112,18 @@ struct WidgetView: View {
     // MARK: - Hover: large controls (take over the whole text area)
 
     private var controlsBlock: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 3) { // tight enough to leave room for "-125:03"
             ctlButton("backward.fill", size: 14) { model.previous() }
             ctlButton(model.isPlaying ? "pause.fill" : "play.fill", size: 18) { model.playPause() }
             ctlButton("forward.fill", size: 14) { model.next() }
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
             Text(remainingText)
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
             if model.showHideButton {
-                Button { model.snooze(PlayerModel.quickHideSeconds) } label: {
+                Button { if !ui.justDragged { model.snooze(PlayerModel.quickHideSeconds) } } label: {
                     Image(systemName: "eye.slash")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -121,7 +137,7 @@ struct WidgetView: View {
     }
 
     private func ctlButton(_ symbol: String, size: CGFloat, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button { if !ui.justDragged { action() } } label: {
             Image(systemName: symbol)
                 .font(.system(size: size, weight: .bold))
                 .foregroundStyle(.primary.opacity(0.95))
